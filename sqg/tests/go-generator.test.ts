@@ -56,9 +56,35 @@ describe("go/duckdb", () => {
     );
   });
 
-  it("rejects a JSON annotation on a column that is still JSON", async () => {
-    const sql = "/* QUERY raw\nresult:\n  payload: JSON<Look>\n*/\nSELECT '{}'::JSON AS payload;";
-    await expect(generate(sql)).rejects.toThrow(/Column 'payload' is JSON/);
+  it("rejects a VARIANT column and shows the way out", async () => {
+    await expect(generate("-- QUERY raw\nSELECT 1::VARIANT AS payload;")).rejects.toMatchObject({
+      message: expect.stringContaining("duckdb-go cannot read VARIANT"),
+      suggestion: expect.stringContaining("json_transform_strict(payload::JSON, "),
+    });
+  });
+
+  it("makes values not null unless the query says otherwise", async () => {
+    const sql =
+      "/* QUERY look\nresult:\n  look.note: null\n  tags[]: null\n*/\n" +
+      "SELECT {'city': 'Izmir', 'note': 'x'} AS look, ['a'] AS tags;";
+    const go = await generate(sql);
+    expect(go).toContain("City string\n");
+    expect(go).toContain("Note sql.Null[string]\n");
+    expect(go).toContain("Tags []sql.Null[string]\n");
+  });
+
+  it("rejects a path that is not in the result", async () => {
+    const sql = "/* QUERY look\nresult:\n  look.nte: null\n*/\nSELECT {'note': 'x'} AS look;";
+    await expect(generate(sql)).rejects.toMatchObject({
+      message: expect.stringContaining("annotates 'look.nte', which the query does not return"),
+      suggestion: "Known paths: look, look.note",
+    });
+  });
+
+  it("rejects a type on a path inside a column", async () => {
+    const sql =
+      "/* QUERY look\nresult:\n  look.id: BIGINT\n*/\nSELECT {'id': 1} AS look;";
+    await expect(generate(sql)).rejects.toThrow(/gives 'look.id' the type BIGINT/);
   });
 
   it("rejects an annotation that contradicts the database", async () => {
@@ -73,7 +99,7 @@ describe("go/duckdb", () => {
   });
 
   it("names a column that has no alias", async () => {
-    expect(await generate("-- QUERY total\nSELECT count(*);")).toMatch(/Count\w* sql\.Null\[int64\]/);
+    expect(await generate("-- QUERY total\nSELECT count(*);")).toMatch(/Count\w* int64/);
   });
 
   it("keeps a file named like a Go test buildable", async () => {

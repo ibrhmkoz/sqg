@@ -5,9 +5,12 @@ import type { DbEngine } from "../constants.js";
 import { SqgError } from "../errors.js";
 import {
   type ColumnInfo,
+  type ColumnType,
   isNullLiteral,
-  JsonType,
+  ListType,
+  MapType,
   type SQLQuery,
+  StructType,
   type TableInfo,
 } from "../sql-query.js";
 import {
@@ -32,6 +35,8 @@ import type { AuxiliaryFile } from "./types.js";
 
 interface GoField {
   sqlName: string;
+  /** Where the value sits in the row, for example `address.city`. Empty for a parameter. */
+  path: string;
   goName: string;
   type: string;
   decoder: string;
@@ -40,13 +45,14 @@ interface GoField {
 /** The generator writes its own declarations. Only the type name is needed from a mapper. */
 class GoTypeMapper extends TypeMapper {
   override getTypeName(column: ColumnInfo): string {
-    return goColumnType(column, goExportedName(column.name)).name;
+    const { name, type, nullable } = column;
+    return goColumnType(type, goExportedName(name), name, () => nullable).name;
   }
   formatListType(elementType: string): string {
     return `[]${elementType}`;
   }
   protected mapPrimitiveType(type: string, nullable: boolean): string {
-    return goColumnType({ type, nullable }, "").name;
+    return goColumnType(type, "", "", () => nullable).name;
   }
   protected formatStructTypeName(fieldName: string): string {
     return goExportedName(fieldName);
@@ -165,20 +171,23 @@ export class GoDuckDBGenerator extends BaseGenerator {
       return blocks.join("\n\n");
     }
 
+    rejectWrongAnnotations(query);
     let rowType: string;
     let targets: string[];
     if (query.isPluck) {
-      const field = this.field(query, query.columns[0], `${name}Value`);
-      this.renderNested(query, query.columns[0], `${name}Value`, blocks, typeNames);
+      const [column] = query.columns;
+      const field = this.field(query, column, column.name, `${name}Value`);
+      this.renderNested(query, column, column.name, `${name}Value`, blocks, typeNames);
       rowType = field.type;
       targets = [`sqgInto(row, ${field.decoder})`];
     } else {
       rowType = `${name}Row`;
       claim(typeNames, rowType, query);
-      const fields = this.fields(query, query.columns, rowType);
+      const fields = this.fields(query, query.columns, "", rowType);
       blocks.push(renderStruct(rowType, fields));
       for (const column of query.columns) {
-        this.renderNested(query, column, rowType + goExportedName(column.name), blocks, typeNames);
+        const typeName = rowType + goExportedName(column.name);
+        this.renderNested(query, column, column.name, typeName, blocks, typeNames);
       }
       targets = fields.map((f) => `sqgInto(&row.${f.goName}, ${f.decoder})`);
     }
@@ -203,14 +212,16 @@ export class GoDuckDBGenerator extends BaseGenerator {
   private renderNested(
     query: SQLQuery,
     column: ColumnInfo,
+    path: string,
     typeName: string,
     blocks: string[],
     typeNames: Map<string, string>,
   ): void {
-    const struct = structInside(column.type);
-    if (!struct) return;
+    const inside = structInside(column.type, path);
+    if (!inside) return;
+    const { struct } = inside;
     claim(typeNames, typeName, query);
-    const fields = this.fields(query, struct.fields, typeName);
+    const fields = this.fields(query, struct.fields, `${inside.path}.`, typeName);
     blocks.push(renderStruct(typeName, fields));
     blocks.push(
       `func decode${typeName}(src any) (${typeName}, error) {\n` +
@@ -227,27 +238,39 @@ export class GoDuckDBGenerator extends BaseGenerator {
         "\treturn out, nil\n}",
     );
     for (const field of struct.fields) {
-      this.renderNested(query, field, typeName + goExportedName(field.name), blocks, typeNames);
+      const fieldPath = `${inside.path}.${field.name}`;
+      const fieldType = typeName + goExportedName(field.name);
+      this.renderNested(query, field, fieldPath, fieldType, blocks, typeNames);
     }
   }
 
-  private fields(query: SQLQuery, columns: ColumnInfo[], parent: string): GoField[] {
-    const fields = columns.map((c) => this.field(query, c, parent + goExportedName(c.name)));
+  private fields(
+    query: SQLQuery,
+    columns: ColumnInfo[],
+    pathPrefix: string,
+    parentType: string,
+  ): GoField[] {
+    const fields = columns.map((c) =>
+      this.field(query, c, pathPrefix + c.name, parentType + goExportedName(c.name)),
+    );
     rejectDuplicates(query, fields, "columns");
     return fields;
   }
 
-  private field(query: SQLQuery, column: ColumnInfo, structName: string): GoField {
+  private field(query: SQLQuery, column: ColumnInfo, path: string, structName: string): GoField {
     const goName = goExportedName(column.name);
     if (!goName) {
       throw inQuery(query, `Column '${column.name}' has no usable Go name`, "Add an alias with AS");
     }
-    rejectWrongAnnotation(query, column);
+    // DuckDB calls every result column nullable, even count(*). That says nothing, so a value is
+    // not null unless the query says so. A NULL that still arrives is an error at run time.
+    const annotations = query.config?.result;
+    const isNullable = (at: string) => annotations?.get(at)?.nullable ?? false;
     try {
-      const { name: type, decoder } = goColumnType(column, structName);
-      return { sqlName: column.name, goName, type, decoder };
+      const { name: type, decoder } = goColumnType(column.type, structName, path, isNullable);
+      return { sqlName: column.name, path, goName, type, decoder };
     } catch (error) {
-      throw withQuery(error, query, `Column '${column.name}'`);
+      throw withQuery(error, query, `Column '${path}'`);
     }
   }
 
@@ -255,14 +278,14 @@ export class GoDuckDBGenerator extends BaseGenerator {
     return [...query.variables].map(([sqlName, sample]) => {
       const goName = goParameterName(sqlName);
       if (sqlName.startsWith("sources_")) {
-        return { sqlName, goName, type: "string", decoder: "" };
+        return { sqlName, path: "", goName, type: "string", decoder: "" };
       }
       try {
         const type = goParameterType(
           query.parameterTypes?.get(sqlName) ?? detectParameterType(sample),
           isNullLiteral(sample),
         );
-        return { sqlName, goName, type, decoder: "" };
+        return { sqlName, path: "", goName, type, decoder: "" };
       } catch (error) {
         throw withQuery(error, query, `Parameter '${sqlName}'`);
       }
@@ -353,23 +376,46 @@ function rejectDuplicates(query: SQLQuery, fields: GoField[], what: string): voi
   }
 }
 
-/** Go reads the exact type the driver returns. An annotation cannot change that type. */
-function rejectWrongAnnotation(query: SQLQuery, column: ColumnInfo): void {
-  const actual = column.introspectedType;
-  if (actual === undefined || actual.toString() === column.type.toString()) return;
-  if (actual instanceof JsonType) {
-    throw inQuery(
-      query,
-      `Column '${column.name}' is JSON, which duckdb-go decodes before we see it`,
-      `Cast it to text: ${column.name}::VARCHAR AS ${column.name}`,
-    );
+/** Go reads the exact type the driver returns. An annotation can only talk about NULL. */
+function rejectWrongAnnotations(query: SQLQuery): void {
+  for (const column of query.columns) {
+    const actual = column.introspectedType;
+    if (actual !== undefined && actual.toString() !== column.type.toString()) {
+      throw inQuery(
+        query,
+        `Column '${column.name}' is ${actual}, but 'result:' says ${column.type}`,
+        "Cast it in the SQL. Write only 'null' or 'not null' under 'result:'",
+      );
+    }
   }
-  if (actual.toString() !== "VARCHAR" || !column.type.toString().startsWith("JSON<")) {
-    throw inQuery(
-      query,
-      `Column '${column.name}' is ${actual}, but 'result:' says ${column.type}`,
-      `Cast it in the SQL, or write only 'not null'`,
-    );
+  const known = new Set<string>();
+  for (const column of query.columns) collectPaths(column.type, column.name, known);
+  for (const [path, { type }] of query.config?.result ?? []) {
+    if (!known.has(path)) {
+      throw inQuery(
+        query,
+        `'result:' annotates '${path}', which the query does not return`,
+        `Known paths: ${[...known].join(", ")}`,
+      );
+    }
+    if (type && !query.columns.some((c) => c.name === path)) {
+      throw inQuery(
+        query,
+        `'result:' gives '${path}' the type ${type}`,
+        "Cast it in the SQL. Write only 'null' or 'not null' under 'result:'",
+      );
+    }
+  }
+}
+
+function collectPaths(type: ColumnType, path: string, paths: Set<string>): void {
+  paths.add(path);
+  if (type instanceof ListType) collectPaths(type.baseType, `${path}[]`, paths);
+  else if (type instanceof MapType) collectPaths(type.valueType.type, `${path}[]`, paths);
+  else if (type instanceof StructType) {
+    for (const field of type.fields) collectPaths(field.type, `${path}.${field.name}`, paths);
+  } else if (/\[\d+\]$/.test(type.toString())) {
+    collectPaths(type.toString().replace(/\[\d+\]$/, ""), `${path}[]`, paths);
   }
 }
 

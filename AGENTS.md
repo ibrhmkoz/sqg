@@ -240,8 +240,12 @@ The driver can be omitted to use the default driver for that language/engine com
 ### Go (experimental)
 
 - A file `shop.sql` becomes `shop.sql.go`. Shared helpers go to `sqg_runtime.go` in the same package.
-- A column that may be NULL becomes `sql.Null[T]`. Lists, maps, `[]byte` and `*big.Int` use `nil` instead. Write `not null` under `result:` to drop it.
-- JSON columns are rejected, because duckdb-go decodes them to `any` and rounds large numbers. Write `payload::VARCHAR AS payload` and annotate it as `payload: JSON<YourGoType>`.
+- Values are not null by default. A NULL that still arrives is an error at run time. DuckDB reports every result column as nullable, even `count(*)`, so its answer is not used.
+- Write `null` under `result:` for a value that may be NULL. It becomes `sql.Null[T]`. Lists, maps, `[]byte` and `*big.Int` use `nil` instead. Paths reach inside a column: `address.city: null`, `tags[]: null` (list items and map values), `lines[].note: null`. Other generators ignore such paths.
+- JSON and VARIANT columns are rejected. duckdb-go decodes JSON to `any` and rounds large numbers, and it cannot read VARIANT. Give the value a shape in the SQL (cast VARIANT to JSON first):
+  - `json_transform_strict(payload, '{"user_id": "BIGINT"}')`: a missing key or a wrong type is an error. Unknown keys are ignored.
+  - `json_transform(...)`: both arrive as NULL. That is still an error, unless the field is marked `null`. Use it when some keys are optional.
+  - Do not cast `payload::VARIANT::STRUCT(...)`. DuckDB 2.0.0 fails the whole query on an empty object.
 - Generated code checks column names, column order and exact types at run time. A changed parquet or CSV file is an error, not a wrong value.
 - Not supported yet: appenders, `applyMigrations`, `attach<Source>`, `:result=Name`, struct and map parameters.
 

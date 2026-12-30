@@ -1,6 +1,5 @@
 import { camelCase, pascalCase } from "es-toolkit/string";
 import {
-  type ColumnInfo,
   type ColumnType,
   EnumType,
   JsonType,
@@ -67,19 +66,26 @@ const SCALARS: Record<string, GoType> = {
   REAL: value("float64"),
 };
 
-const JSON_OF = /^JSON<(.+)>$/;
+const GIVE_JSON_A_SHAPE = `Give it a shape in the SQL: json_transform_strict(payload, '{"user_id": "BIGINT"}')`;
 const FIXED_ARRAY = /^(.+)\[\d+\]$/;
+
+/** Answers whether the value at a path may be NULL. Paths look like `address.city` and `tags[]`. */
+export type IsNullable = (path: string) => boolean;
 
 /**
  * @param structName - Go name for the struct found inside this type, if there is one
  */
-export function goType(type: ColumnType, structName: string): GoType {
+function goType(
+  type: ColumnType,
+  structName: string,
+  path: string,
+  isNullable: IsNullable,
+): GoType {
   if (type instanceof JsonType) {
     // The driver decodes JSON to map[string]any. Numbers above 2^53 lose digits there.
     throw new UnsupportedGoType(
       "duckdb-go decodes JSON columns to 'any' and rounds large numbers",
-      "Cast it to text in the SQL (payload::VARCHAR AS payload). " +
-        "To decode it, annotate the column with 'JSON<YourGoType>' under 'result:'",
+      GIVE_JSON_A_SHAPE,
     );
   }
   if (type instanceof EnumType) {
@@ -89,17 +95,17 @@ export function goType(type: ColumnType, structName: string): GoType {
     return { name: structName, decoder: `decode${structName}`, hasNil: false };
   }
   if (type instanceof ListType) {
-    return listOf(goColumnType({ type: type.baseType, nullable: true }, structName));
+    return listOf(goColumnType(type.baseType, structName, `${path}[]`, isNullable));
   }
   if (type instanceof MapType) {
-    const key = goType(type.keyType.type, `${structName}Key`);
-    if (!isScalarKey(type.keyType.type)) {
+    const key = goType(type.keyType.type, "", path, isNullable);
+    if (key.hasNil || type.keyType.type instanceof StructType) {
       throw new UnsupportedGoType(
         `duckdb-go cannot read a MAP with ${type.keyType.type} keys`,
         "Use map_entries() or a scalar key",
       );
     }
-    const element = goColumnType({ type: type.valueType.type, nullable: true }, structName);
+    const element = goColumnType(type.valueType.type, structName, `${path}[]`, isNullable);
     return {
       name: `map[${key.name}]${element.name}`,
       decoder: `sqgMap(${key.decoder}, ${element.decoder})`,
@@ -108,10 +114,6 @@ export function goType(type: ColumnType, structName: string): GoType {
   }
 
   const text = type.toString();
-  const json = JSON_OF.exec(text);
-  if (json) {
-    return { name: json[1], decoder: `sqgJSON[${json[1]}]`, hasNil: false };
-  }
   const upper = text.toUpperCase();
   const scalar = SCALARS[upper];
   if (scalar) {
@@ -126,9 +128,15 @@ export function goType(type: ColumnType, structName: string): GoType {
   if (upper.startsWith("UNION(")) {
     return value("duckdb.Union");
   }
+  if (upper === "VARIANT") {
+    throw new UnsupportedGoType(
+      "duckdb-go cannot read VARIANT",
+      GIVE_JSON_A_SHAPE.replace("payload", "payload::JSON"),
+    );
+  }
   const array = FIXED_ARRAY.exec(text);
   if (array) {
-    return listOf(goColumnType({ type: array[1], nullable: true }, structName));
+    return listOf(goColumnType(array[1], structName, `${path}[]`, isNullable));
   }
   throw new UnsupportedGoType(
     `type ${text} has no Go equivalent`,
@@ -140,18 +148,15 @@ function listOf(element: { name: string; decoder: string }): GoType {
   return { name: `[]${element.name}`, decoder: `sqgList(${element.decoder})`, hasNil: true };
 }
 
-function isScalarKey(type: ColumnType): boolean {
-  const go = goType(type, "");
-  return !go.hasNil && !(type instanceof StructType);
-}
-
-/** Go type and decoder of a column, with NULL taken into account. */
+/** Go type and decoder of the value at a path, with NULL taken into account. */
 export function goColumnType(
-  column: Pick<ColumnInfo, "type" | "nullable">,
+  type: ColumnType,
   structName: string,
+  path: string,
+  isNullable: IsNullable,
 ): { name: string; decoder: string } {
-  const go = goType(column.type, structName);
-  if (!column.nullable) {
+  const go = goType(type, structName, path, isNullable);
+  if (!isNullable(path)) {
     return { name: go.name, decoder: go.decoder };
   }
   return go.hasNil
@@ -174,15 +179,18 @@ export function goParameterType(type: ColumnType, nullable: boolean): string {
   if (type instanceof JsonType || type.toString().toUpperCase() === "UUID") {
     return nullable ? "sql.Null[string]" : "string";
   }
-  const go = goType(type, "");
+  const go = goType(type, "", "", () => false);
   return nullable && !go.hasNil ? `sql.Null[${go.name}]` : go.name;
 }
 
-/** The struct inside a column type, looking through lists and maps. */
-export function structInside(type: ColumnType): StructType | undefined {
-  if (type instanceof StructType) return type;
-  if (type instanceof ListType) return structInside(type.baseType);
-  if (type instanceof MapType) return structInside(type.valueType.type);
+/** The struct inside a column type and its path, looking through lists and maps. */
+export function structInside(
+  type: ColumnType,
+  path: string,
+): { struct: StructType; path: string } | undefined {
+  if (type instanceof StructType) return { struct: type, path };
+  if (type instanceof ListType) return structInside(type.baseType, `${path}[]`);
+  if (type instanceof MapType) return structInside(type.valueType.type, `${path}[]`);
   return undefined;
 }
 

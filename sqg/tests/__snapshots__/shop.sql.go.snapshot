@@ -57,8 +57,8 @@ type GetOrderRow struct {
 	ID       int64
 	Customer string
 	Note     sql.Null[string]
-	Tags     []sql.Null[string]
-	Total    sql.Null[duckdb.Decimal]
+	Tags     []string
+	Total    duckdb.Decimal
 	PlacedAt sql.Null[time.Time]
 }
 
@@ -70,8 +70,8 @@ var queryGetOrder = sqgQuery[GetOrderRow]{
 			sqgInto(&row.ID, sqgValue[int64]),
 			sqgInto(&row.Customer, sqgValue[string]),
 			sqgInto(&row.Note, sqgNull(sqgValue[string])),
-			sqgInto(&row.Tags, sqgNil(sqgList(sqgNull(sqgValue[string])))),
-			sqgInto(&row.Total, sqgNull(sqgValue[duckdb.Decimal])),
+			sqgInto(&row.Tags, sqgNil(sqgList(sqgValue[string]))),
+			sqgInto(&row.Total, sqgValue[duckdb.Decimal]),
 			sqgInto(&row.PlacedAt, sqgNull(sqgValue[time.Time])),
 		}
 	},
@@ -83,25 +83,72 @@ func (q *Shop) GetOrder(ctx context.Context, id int64) (GetOrderRow, error) {
 
 const sqlCountOrders = `SELECT count(*) FROM orders;`
 
-var queryCountOrders = sqgQuery[sql.Null[int64]]{
+var queryCountOrders = sqgQuery[int64]{
 	"count_orders",
 	[]string{"count_star()"},
-	func(row *sql.Null[int64]) []any {
+	func(row *int64) []any {
 		return []any{
-			sqgInto(row, sqgNull(sqgValue[int64])),
+			sqgInto(row, sqgValue[int64]),
 		}
 	},
 }
 
-func (q *Shop) CountOrders(ctx context.Context) (sql.Null[int64], error) {
+func (q *Shop) CountOrders(ctx context.Context) (int64, error) {
 	return queryCountOrders.one(ctx, q.db, sqlCountOrders)
 }
 
-const sqlReceipts = `SELECT id, receipt::VARCHAR AS receipt FROM orders ORDER BY id;`
+const sqlReceipts = `SELECT id, json_transform(receipt,
+    '{"number": "BIGINT", "coupon": "VARCHAR", "lines": [{"sku": "VARCHAR", "discount": "BIGINT"}]}'
+) AS receipt
+FROM orders ORDER BY id;`
 
 type ReceiptsRow struct {
 	ID      int64
-	Receipt Receipt
+	Receipt ReceiptsRowReceipt
+}
+
+type ReceiptsRowReceipt struct {
+	Number int64
+	Coupon sql.Null[string]
+	Lines  []ReceiptsRowReceiptLines
+}
+
+func decodeReceiptsRowReceipt(src any) (ReceiptsRowReceipt, error) {
+	var out ReceiptsRowReceipt
+	fields, err := sqgStruct(src, 3)
+	if err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "number", &out.Number, sqgValue[int64]); err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "coupon", &out.Coupon, sqgNull(sqgValue[string])); err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "lines", &out.Lines, sqgList(decodeReceiptsRowReceiptLines)); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+type ReceiptsRowReceiptLines struct {
+	Sku      string
+	Discount sql.Null[int64]
+}
+
+func decodeReceiptsRowReceiptLines(src any) (ReceiptsRowReceiptLines, error) {
+	var out ReceiptsRowReceiptLines
+	fields, err := sqgStruct(src, 2)
+	if err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "discount", &out.Discount, sqgNull(sqgValue[int64])); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 var queryReceipts = sqgQuery[ReceiptsRow]{
@@ -110,7 +157,7 @@ var queryReceipts = sqgQuery[ReceiptsRow]{
 	func(row *ReceiptsRow) []any {
 		return []any{
 			sqgInto(&row.ID, sqgValue[int64]),
-			sqgInto(&row.Receipt, sqgJSON[Receipt]),
+			sqgInto(&row.Receipt, decodeReceiptsRowReceipt),
 		}
 	},
 }
@@ -119,20 +166,57 @@ func (q *Shop) Receipts(ctx context.Context) ([]ReceiptsRow, error) {
 	return queryReceipts.many(ctx, q.db, sqlReceipts)
 }
 
-const sqlReceiptOnly = `SELECT receipt::VARCHAR AS receipt FROM orders ORDER BY id;`
+const sqlStrictReceipts = `SELECT json_transform_strict(receipt, '{"number": "BIGINT", "lines": [{"sku": "VARCHAR"}]}') AS receipt
+FROM orders ORDER BY id;`
 
-var queryReceiptOnly = sqgQuery[sql.Null[Receipt]]{
-	"receipt_only",
+type StrictReceiptsValue struct {
+	Number int64
+	Lines  []StrictReceiptsValueLines
+}
+
+func decodeStrictReceiptsValue(src any) (StrictReceiptsValue, error) {
+	var out StrictReceiptsValue
+	fields, err := sqgStruct(src, 2)
+	if err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "number", &out.Number, sqgValue[int64]); err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "lines", &out.Lines, sqgList(decodeStrictReceiptsValueLines)); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+type StrictReceiptsValueLines struct {
+	Sku string
+}
+
+func decodeStrictReceiptsValueLines(src any) (StrictReceiptsValueLines, error) {
+	var out StrictReceiptsValueLines
+	fields, err := sqgStruct(src, 1)
+	if err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+var queryStrictReceipts = sqgQuery[StrictReceiptsValue]{
+	"strict_receipts",
 	[]string{"receipt"},
-	func(row *sql.Null[Receipt]) []any {
+	func(row *StrictReceiptsValue) []any {
 		return []any{
-			sqgInto(row, sqgNull(sqgJSON[Receipt])),
+			sqgInto(row, decodeStrictReceiptsValue),
 		}
 	},
 }
 
-func (q *Shop) ReceiptOnly(ctx context.Context) ([]sql.Null[Receipt], error) {
-	return queryReceiptOnly.many(ctx, q.db, sqlReceiptOnly)
+func (q *Shop) StrictReceipts(ctx context.Context) ([]StrictReceiptsValue, error) {
+	return queryStrictReceipts.many(ctx, q.db, sqlStrictReceipts)
 }
 
 type SameTwiceParams struct {
@@ -142,17 +226,17 @@ type SameTwiceParams struct {
 
 const sqlSameTwice = `SELECT $1 || $2 || $1 AS text;`
 
-var querySameTwice = sqgQuery[sql.Null[string]]{
+var querySameTwice = sqgQuery[string]{
 	"same_twice",
 	[]string{"text"},
-	func(row *sql.Null[string]) []any {
+	func(row *string) []any {
 		return []any{
-			sqgInto(row, sqgNull(sqgValue[string])),
+			sqgInto(row, sqgValue[string]),
 		}
 	},
 }
 
-func (q *Shop) SameTwice(ctx context.Context, params SameTwiceParams) (sql.Null[string], error) {
+func (q *Shop) SameTwice(ctx context.Context, params SameTwiceParams) (string, error) {
 	return querySameTwice.one(ctx, q.db, sqlSameTwice, params.Word, params.Other)
 }
 
@@ -162,20 +246,20 @@ const sqlNested = `SELECT
     MAP {'red': [1, 2]} AS sizes,
     [[1], [2, 3]] AS grid,
     [1, 2, 3]::INTEGER[3] AS fixed,
-    MAP {'home': {'floor': 3}} AS floors;`
+    MAP {'home': {'floor': 3, 'note': NULL::VARCHAR}} AS floors;`
 
 type NestedRow struct {
-	Address sql.Null[NestedRowAddress]
+	Address NestedRowAddress
 	Lines   []sql.Null[NestedRowLines]
-	Sizes   map[string][]sql.Null[int32]
-	Grid    [][]sql.Null[int32]
-	Fixed   []sql.Null[int32]
-	Floors  map[string]sql.Null[NestedRowFloors]
+	Sizes   map[string][]int32
+	Grid    [][]int32
+	Fixed   []int32
+	Floors  map[string]NestedRowFloors
 }
 
 type NestedRowAddress struct {
-	City sql.Null[string]
-	Geo  sql.Null[NestedRowAddressGeo]
+	City string
+	Geo  NestedRowAddressGeo
 }
 
 func decodeNestedRowAddress(src any) (NestedRowAddress, error) {
@@ -184,17 +268,17 @@ func decodeNestedRowAddress(src any) (NestedRowAddress, error) {
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "city", &out.City, sqgNull(sqgValue[string])); err != nil {
+	if err := sqgField(fields, "city", &out.City, sqgValue[string]); err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "geo", &out.Geo, sqgNull(decodeNestedRowAddressGeo)); err != nil {
+	if err := sqgField(fields, "geo", &out.Geo, decodeNestedRowAddressGeo); err != nil {
 		return out, err
 	}
 	return out, nil
 }
 
 type NestedRowAddressGeo struct {
-	Lat sql.Null[float64]
+	Lat float64
 	Lon sql.Null[float64]
 }
 
@@ -204,7 +288,7 @@ func decodeNestedRowAddressGeo(src any) (NestedRowAddressGeo, error) {
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "lat", &out.Lat, sqgNull(sqgValue[float64])); err != nil {
+	if err := sqgField(fields, "lat", &out.Lat, sqgValue[float64]); err != nil {
 		return out, err
 	}
 	if err := sqgField(fields, "lon", &out.Lon, sqgNull(sqgValue[float64])); err != nil {
@@ -214,8 +298,8 @@ func decodeNestedRowAddressGeo(src any) (NestedRowAddressGeo, error) {
 }
 
 type NestedRowLines struct {
-	Sku      sql.Null[string]
-	Quantity sql.Null[int32]
+	Sku      string
+	Quantity int32
 }
 
 func decodeNestedRowLines(src any) (NestedRowLines, error) {
@@ -224,26 +308,30 @@ func decodeNestedRowLines(src any) (NestedRowLines, error) {
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "sku", &out.Sku, sqgNull(sqgValue[string])); err != nil {
+	if err := sqgField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "quantity", &out.Quantity, sqgNull(sqgValue[int32])); err != nil {
+	if err := sqgField(fields, "quantity", &out.Quantity, sqgValue[int32]); err != nil {
 		return out, err
 	}
 	return out, nil
 }
 
 type NestedRowFloors struct {
-	Floor sql.Null[int32]
+	Floor int32
+	Note  sql.Null[string]
 }
 
 func decodeNestedRowFloors(src any) (NestedRowFloors, error) {
 	var out NestedRowFloors
-	fields, err := sqgStruct(src, 1)
+	fields, err := sqgStruct(src, 2)
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "floor", &out.Floor, sqgNull(sqgValue[int32])); err != nil {
+	if err := sqgField(fields, "floor", &out.Floor, sqgValue[int32]); err != nil {
+		return out, err
+	}
+	if err := sqgField(fields, "note", &out.Note, sqgNull(sqgValue[string])); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -254,12 +342,12 @@ var queryNested = sqgQuery[NestedRow]{
 	[]string{"address", "lines", "sizes", "grid", "fixed", "floors"},
 	func(row *NestedRow) []any {
 		return []any{
-			sqgInto(&row.Address, sqgNull(decodeNestedRowAddress)),
-			sqgInto(&row.Lines, sqgNil(sqgList(sqgNull(decodeNestedRowLines)))),
-			sqgInto(&row.Sizes, sqgNil(sqgMap(sqgValue[string], sqgNil(sqgList(sqgNull(sqgValue[int32])))))),
-			sqgInto(&row.Grid, sqgNil(sqgList(sqgNil(sqgList(sqgNull(sqgValue[int32])))))),
-			sqgInto(&row.Fixed, sqgNil(sqgList(sqgNull(sqgValue[int32])))),
-			sqgInto(&row.Floors, sqgNil(sqgMap(sqgValue[string], sqgNull(decodeNestedRowFloors)))),
+			sqgInto(&row.Address, decodeNestedRowAddress),
+			sqgInto(&row.Lines, sqgList(sqgNull(decodeNestedRowLines))),
+			sqgInto(&row.Sizes, sqgMap(sqgValue[string], sqgList(sqgValue[int32]))),
+			sqgInto(&row.Grid, sqgList(sqgList(sqgValue[int32]))),
+			sqgInto(&row.Fixed, sqgList(sqgValue[int32])),
+			sqgInto(&row.Floors, sqgMap(sqgValue[string], decodeNestedRowFloors)),
 		}
 	},
 }
@@ -281,37 +369,37 @@ const sqlScalars = `SELECT
     union_value(num := 2) AS choice;`
 
 type ScalarsRow struct {
-	Flag      sql.Null[bool]
-	I8        sql.Null[int8]
-	I16       sql.Null[int16]
-	I32       sql.Null[int32]
-	I64       sql.Null[int64]
-	U8        sql.Null[uint8]
-	U16       sql.Null[uint16]
-	U32       sql.Null[uint32]
-	U64       sql.Null[uint64]
+	Flag      bool
+	I8        int8
+	I16       int16
+	I32       int32
+	I64       int64
+	U8        uint8
+	U16       uint16
+	U32       uint32
+	U64       uint64
 	Huge      *big.Int
 	Uhuge     *big.Int
 	BigNumber *big.Int
-	F32       sql.Null[float32]
-	F64       sql.Null[float64]
-	Price     sql.Null[duckdb.Decimal]
-	Text      sql.Null[string]
+	F32       float32
+	F64       float64
+	Price     duckdb.Decimal
+	Text      string
 	Bytes     []byte
-	Bits      sql.Null[string]
-	Day       sql.Null[time.Time]
-	Clock     sql.Null[time.Time]
-	ClockTz   sql.Null[time.Time]
-	At        sql.Null[time.Time]
-	AtTz      sql.Null[time.Time]
-	AtS       sql.Null[time.Time]
-	AtMs      sql.Null[time.Time]
-	AtNs      sql.Null[time.Time]
-	Span      sql.Null[duckdb.Interval]
-	UserID    sql.Null[duckdb.UUID]
-	Ids       []sql.Null[duckdb.UUID]
-	Status    sql.Null[string]
-	Choice    sql.Null[duckdb.Union]
+	Bits      string
+	Day       time.Time
+	Clock     time.Time
+	ClockTz   time.Time
+	At        time.Time
+	AtTz      time.Time
+	AtS       time.Time
+	AtMs      time.Time
+	AtNs      time.Time
+	Span      duckdb.Interval
+	UserID    duckdb.UUID
+	Ids       []duckdb.UUID
+	Status    string
+	Choice    duckdb.Union
 }
 
 var queryScalars = sqgQuery[ScalarsRow]{
@@ -319,37 +407,37 @@ var queryScalars = sqgQuery[ScalarsRow]{
 	[]string{"flag", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "huge", "uhuge", "big_number", "f32", "f64", "price", "text", "bytes", "bits", "day", "clock", "clock_tz", "at", "at_tz", "at_s", "at_ms", "at_ns", "span", "user_id", "ids", "status", "choice"},
 	func(row *ScalarsRow) []any {
 		return []any{
-			sqgInto(&row.Flag, sqgNull(sqgValue[bool])),
-			sqgInto(&row.I8, sqgNull(sqgValue[int8])),
-			sqgInto(&row.I16, sqgNull(sqgValue[int16])),
-			sqgInto(&row.I32, sqgNull(sqgValue[int32])),
-			sqgInto(&row.I64, sqgNull(sqgValue[int64])),
-			sqgInto(&row.U8, sqgNull(sqgValue[uint8])),
-			sqgInto(&row.U16, sqgNull(sqgValue[uint16])),
-			sqgInto(&row.U32, sqgNull(sqgValue[uint32])),
-			sqgInto(&row.U64, sqgNull(sqgValue[uint64])),
-			sqgInto(&row.Huge, sqgNil(sqgValue[*big.Int])),
-			sqgInto(&row.Uhuge, sqgNil(sqgValue[*big.Int])),
-			sqgInto(&row.BigNumber, sqgNil(sqgValue[*big.Int])),
-			sqgInto(&row.F32, sqgNull(sqgValue[float32])),
-			sqgInto(&row.F64, sqgNull(sqgValue[float64])),
-			sqgInto(&row.Price, sqgNull(sqgValue[duckdb.Decimal])),
-			sqgInto(&row.Text, sqgNull(sqgValue[string])),
-			sqgInto(&row.Bytes, sqgNil(sqgBytes)),
-			sqgInto(&row.Bits, sqgNull(sqgValue[string])),
-			sqgInto(&row.Day, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.Clock, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.ClockTz, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.At, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.AtTz, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.AtS, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.AtMs, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.AtNs, sqgNull(sqgValue[time.Time])),
-			sqgInto(&row.Span, sqgNull(sqgValue[duckdb.Interval])),
-			sqgInto(&row.UserID, sqgNull(sqgUUID)),
-			sqgInto(&row.Ids, sqgNil(sqgList(sqgNull(sqgUUID)))),
-			sqgInto(&row.Status, sqgNull(sqgValue[string])),
-			sqgInto(&row.Choice, sqgNull(sqgValue[duckdb.Union])),
+			sqgInto(&row.Flag, sqgValue[bool]),
+			sqgInto(&row.I8, sqgValue[int8]),
+			sqgInto(&row.I16, sqgValue[int16]),
+			sqgInto(&row.I32, sqgValue[int32]),
+			sqgInto(&row.I64, sqgValue[int64]),
+			sqgInto(&row.U8, sqgValue[uint8]),
+			sqgInto(&row.U16, sqgValue[uint16]),
+			sqgInto(&row.U32, sqgValue[uint32]),
+			sqgInto(&row.U64, sqgValue[uint64]),
+			sqgInto(&row.Huge, sqgValue[*big.Int]),
+			sqgInto(&row.Uhuge, sqgValue[*big.Int]),
+			sqgInto(&row.BigNumber, sqgValue[*big.Int]),
+			sqgInto(&row.F32, sqgValue[float32]),
+			sqgInto(&row.F64, sqgValue[float64]),
+			sqgInto(&row.Price, sqgValue[duckdb.Decimal]),
+			sqgInto(&row.Text, sqgValue[string]),
+			sqgInto(&row.Bytes, sqgBytes),
+			sqgInto(&row.Bits, sqgValue[string]),
+			sqgInto(&row.Day, sqgValue[time.Time]),
+			sqgInto(&row.Clock, sqgValue[time.Time]),
+			sqgInto(&row.ClockTz, sqgValue[time.Time]),
+			sqgInto(&row.At, sqgValue[time.Time]),
+			sqgInto(&row.AtTz, sqgValue[time.Time]),
+			sqgInto(&row.AtS, sqgValue[time.Time]),
+			sqgInto(&row.AtMs, sqgValue[time.Time]),
+			sqgInto(&row.AtNs, sqgValue[time.Time]),
+			sqgInto(&row.Span, sqgValue[duckdb.Interval]),
+			sqgInto(&row.UserID, sqgUUID),
+			sqgInto(&row.Ids, sqgList(sqgUUID)),
+			sqgInto(&row.Status, sqgValue[string]),
+			sqgInto(&row.Choice, sqgValue[duckdb.Union]),
 		}
 	},
 }
@@ -361,7 +449,7 @@ func (q *Shop) Scalars(ctx context.Context) (ScalarsRow, error) {
 const sqlReadEvents = `SELECT * FROM read_csv($1);`
 
 type ReadEventsRow struct {
-	Name  sql.Null[string]
+	Name  string
 	Total int64
 }
 
@@ -370,7 +458,7 @@ var queryReadEvents = sqgQuery[ReadEventsRow]{
 	[]string{"name", "total"},
 	func(row *ReadEventsRow) []any {
 		return []any{
-			sqgInto(&row.Name, sqgNull(sqgValue[string])),
+			sqgInto(&row.Name, sqgValue[string]),
 			sqgInto(&row.Total, sqgValue[int64]),
 		}
 	},
@@ -381,7 +469,7 @@ func (q *Shop) ReadEvents(ctx context.Context, path string) ([]ReadEventsRow, er
 }
 
 type SourceEventsRow struct {
-	Name sql.Null[string]
+	Name string
 }
 
 var querySourceEvents = sqgQuery[SourceEventsRow]{
@@ -389,7 +477,7 @@ var querySourceEvents = sqgQuery[SourceEventsRow]{
 	[]string{"name"},
 	func(row *SourceEventsRow) []any {
 		return []any{
-			sqgInto(&row.Name, sqgNull(sqgValue[string])),
+			sqgInto(&row.Name, sqgValue[string]),
 		}
 	},
 }
@@ -414,32 +502,32 @@ WHERE ($1::VARCHAR[] IS NULL OR list_contains($1::VARCHAR[], customer))
   AND ($2::HUGEINT IS NULL OR id >= $2::HUGEINT)
 ORDER BY id;`
 
-var queryOptionalFilter = sqgQuery[sql.Null[string]]{
+var queryOptionalFilter = sqgQuery[string]{
 	"optional_filter",
 	[]string{"customer"},
-	func(row *sql.Null[string]) []any {
+	func(row *string) []any {
 		return []any{
-			sqgInto(row, sqgNull(sqgValue[string])),
+			sqgInto(row, sqgValue[string]),
 		}
 	},
 }
 
-func (q *Shop) OptionalFilter(ctx context.Context, params OptionalFilterParams) ([]sql.Null[string], error) {
+func (q *Shop) OptionalFilter(ctx context.Context, params OptionalFilterParams) ([]string, error) {
 	return queryOptionalFilter.many(ctx, q.db, sqlOptionalFilter, sqgSlice(params.Customers), sqgPointer(params.Minimum))
 }
 
 const sqlBacktick = "SELECT '`' AS tick;"
 
-var queryBacktick = sqgQuery[sql.Null[string]]{
+var queryBacktick = sqgQuery[string]{
 	"backtick",
 	[]string{"tick"},
-	func(row *sql.Null[string]) []any {
+	func(row *string) []any {
 		return []any{
-			sqgInto(row, sqgNull(sqgValue[string])),
+			sqgInto(row, sqgValue[string]),
 		}
 	},
 }
 
-func (q *Shop) Backtick(ctx context.Context) (sql.Null[string], error) {
+func (q *Shop) Backtick(ctx context.Context) (string, error) {
 	return queryBacktick.one(ctx, q.db, sqlBacktick)
 }

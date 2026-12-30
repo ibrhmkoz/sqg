@@ -989,7 +989,12 @@ function applyResultAnnotations(query: SQLQuery): void {
   const annotations = query.isQuery ? query.config?.result : undefined;
   if (!annotations || annotations.size === 0) return;
   const names = query.columns.map((c) => c.name);
-  const unknown = [...annotations.keys()].filter((name) => !names.includes(name));
+  // `address.city` and `tags[]` point inside a column. The Go generator checks and uses them.
+  const isInside = (path: string) =>
+    names.some((name) => path.startsWith(`${name}.`) || path.startsWith(`${name}[]`));
+  const unknown = [...annotations.keys()].filter(
+    (name) => !names.includes(name) && !isInside(name),
+  );
   if (unknown.length > 0) {
     throw SqgError.inQuery(
       `'result:' annotates ${unknown.map((n) => `'${n}'`).join(", ")}, which the query does not return`,

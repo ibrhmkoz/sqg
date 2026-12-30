@@ -44,7 +44,7 @@ func TestInsertThenRead(t *testing.T) {
 
 	_, err := queries.InsertOrder(ctx, shop.InsertOrderParams{
 		ID: 7, Customer: "Ayse", Tags: []string{"gift", "rush"}, PlacedAt: placedAt,
-		Receipt: `{"number": 9007199254740993, "shop": "Izmir"}`,
+		Receipt: `{"number": 9007199254740993, "lines": [{"sku": "A1"}], "added_later": 1}`,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -57,22 +57,53 @@ func TestInsertThenRead(t *testing.T) {
 	equal(t, order.ID, 7)
 	equal(t, order.Customer, "Ayse")
 	equal(t, order.Note, sql.Null[string]{})
-	equal(t, order.Tags, []sql.Null[string]{{V: "gift", Valid: true}, {V: "rush", Valid: true}})
-	equal(t, order.Total.V, "12.5")
+	equal(t, order.Tags, []string{"gift", "rush"})
+	equal(t, order.Total, "12.5")
 	equal(t, order.PlacedAt.V, placedAt)
 
 	count, err := queries.CountOrders(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, count, sql.Null[int64]{V: 1, Valid: true})
+	equal(t, count, 1)
 
-	// float64 would turn the last digit into 2.
+	// float64 would turn the last digit into 2. The coupon is missing, which the query allows.
 	receipts, err := queries.Receipts(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, receipts, []shop.ReceiptsRow{{ID: 7, Receipt: shop.Receipt{Number: 9007199254740993, Shop: "Izmir"}}})
+	equal(t, receipts, []shop.ReceiptsRow{{ID: 7, Receipt: shop.ReceiptsRowReceipt{
+		Number: 9007199254740993,
+		Lines:  []shop.ReceiptsRowReceiptLines{{Sku: "A1"}},
+	}}})
+}
+
+func TestBrokenJSON(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct{ name, receipt, loose, strict string }{
+		{"empty", `{}`, `struct field "number": got NULL`, `does not have key "number"`},
+		{"key missing", `{"lines": []}`, `struct field "number": got NULL`, `does not have key "number"`},
+		{"key is null", `{"number": null, "lines": []}`, `struct field "number": got NULL`, `struct field "number": got NULL`},
+		{"wrong type", `{"number": "many", "lines": []}`, `struct field "number": got NULL`, "Failed to cast value to numerical"},
+		{"key missing in a list", `{"number": 1, "lines": [{"sku": "A1"}, {}]}`, `item 1: struct field "sku": got NULL`, `does not have key "sku"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			queries := shop.NewShop(open(t))
+			if _, err := queries.InsertOrder(ctx, shop.InsertOrderParams{ID: 1, Customer: "Ayse", Receipt: test.receipt}); err != nil {
+				t.Fatal(err)
+			}
+			_, loose := queries.Receipts(ctx)
+			t.Log(loose)
+			if loose == nil || !strings.Contains(loose.Error(), test.loose) {
+				t.Errorf("got %v, want %s", loose, test.loose)
+			}
+			_, strict := queries.StrictReceipts(ctx)
+			t.Log(strict)
+			if strict == nil || !strings.Contains(strict.Error(), test.strict) {
+				t.Errorf("got %v, want %s", strict, test.strict)
+			}
+		})
+	}
 }
 
 func TestOneWithoutRows(t *testing.T) {
@@ -99,7 +130,7 @@ func TestWorksInsideTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, count.V, 0)
+	equal(t, count, 0)
 }
 
 func TestNested(t *testing.T) {
@@ -107,15 +138,16 @@ func TestNested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, row.Address.V.City.V, "Izmir")
-	equal(t, row.Address.V.Geo.V, shop.NestedRowAddressGeo{Lat: sql.Null[float64]{V: 38.4, Valid: true}})
+	equal(t, row.Address.City, "Izmir")
+	equal(t, row.Address.Geo, shop.NestedRowAddressGeo{Lat: 38.4})
 	equal(t, len(row.Lines), 2)
-	equal(t, row.Lines[0].V.Sku.V, "A1")
+	equal(t, row.Lines[0].V.Sku, "A1")
 	equal(t, row.Lines[1].Valid, false)
-	equal(t, row.Sizes["red"][1].V, 2)
-	equal(t, row.Grid[1][1].V, 3)
+	equal(t, row.Sizes["red"][1], 2)
+	equal(t, row.Grid[1][1], 3)
 	equal(t, len(row.Fixed), 3)
-	equal(t, row.Floors["home"].V.Floor.V, 3)
+	equal(t, row.Floors["home"].Floor, 3)
+	equal(t, row.Floors["home"].Note.Valid, false)
 }
 
 func TestScalars(t *testing.T) {
@@ -124,17 +156,17 @@ func TestScalars(t *testing.T) {
 		t.Fatal(err)
 	}
 	huge, _ := new(big.Int).SetString("170141183460469231731687303715884105727", 10)
-	equal(t, row.U64.V, uint64(18446744073709551615))
+	equal(t, row.U64, uint64(18446744073709551615))
 	equal(t, row.Huge, huge)
-	equal(t, row.Price.V.String(), "1.5")
+	equal(t, row.Price.String(), "1.5")
 	equal(t, row.Bytes, []byte("ab"))
-	equal(t, row.Bits.V, "101")
-	equal(t, row.Day.V, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
-	equal(t, row.Span.V, duckdb.Interval{Days: 1})
-	equal(t, row.UserID.V.String(), "00000000-0000-0000-0000-000000000001")
-	equal(t, row.Ids[0].V.String(), "00000000-0000-0000-0000-000000000002")
-	equal(t, row.Status.V, "paid")
-	equal(t, row.Choice.V.Value, 2)
+	equal(t, row.Bits, "101")
+	equal(t, row.Day, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	equal(t, row.Span, duckdb.Interval{Days: 1})
+	equal(t, row.UserID.String(), "00000000-0000-0000-0000-000000000001")
+	equal(t, row.Ids[0].String(), "00000000-0000-0000-0000-000000000002")
+	equal(t, row.Status, "paid")
+	equal(t, row.Choice.Value, 2)
 }
 
 func TestParameters(t *testing.T) {
@@ -155,7 +187,7 @@ func TestParameters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, some, []sql.Null[string]{{V: "Ceren", Valid: true}})
+	equal(t, some, []string{"Ceren"})
 
 	// nil means no filter. An empty list means nobody.
 	nobody, err := queries.OptionalFilter(ctx, shop.OptionalFilterParams{Customers: []string{}})
@@ -168,13 +200,13 @@ func TestParameters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, text.V, "x-x")
+	equal(t, text, "x-x")
 
 	tick, err := queries.Backtick(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	equal(t, tick.V, "`")
+	equal(t, tick, "`")
 }
 
 // The files below differ from the file the code was generated from.
@@ -186,7 +218,7 @@ func TestChangedFile(t *testing.T) {
 		{"column added", "name,total,extra\nshown,3,4\n", `code was generated for ["name" "total"]`},
 		{"columns swapped", "total,name\n3,shown\n", `query returns columns ["total" "name"]`},
 		{"type changed", "name,total\nshown,3.5\n", "got float64, code was generated for int64"},
-		{"value missing", "name,total\nshown,3\nremoved,\n", "got NULL, column was generated as not null"},
+		{"value missing", "name,total\nshown,3\nremoved,\n", "got NULL, write null for this value under result:"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			// The quote checks escaping of file sources.
@@ -200,7 +232,7 @@ func TestChangedFile(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				equal(t, rows, []shop.ReadEventsRow{{Name: sql.Null[string]{V: "shown", Valid: true}, Total: 3}})
+				equal(t, rows, []shop.ReadEventsRow{{Name: "shown", Total: 3}})
 				if _, err := queries.SourceEvents(ctx, path); err != nil {
 					t.Fatal(err)
 				}

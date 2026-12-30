@@ -18,14 +18,15 @@ CREATE TYPE order_status AS ENUM ('open', 'paid');
 @set note = null
 @set tags = ['gift']
 @set placed_at = '2026-01-02 03:04:05'
-@set receipt = '{}'
+@set receipt = '{"number": 1, "lines": []}'
 INSERT INTO orders (id, customer, note, tags, total, placed_at, receipt)
 VALUES (${id}, ${customer}, ${note}, ${tags}, 12.50, ${placed_at}, ${receipt});
 
 /* QUERY get_order :one
 result:
-  id: not null
-  customer: not null
+  note: null
+  tags: null
+  placed_at: null
 */
 @set id = 1
 SELECT id, customer, note, tags, total, placed_at FROM orders WHERE id = ${id};
@@ -35,30 +36,36 @@ SELECT count(*) FROM orders;
 
 /* QUERY receipts
 result:
-  id: not null
-  receipt: JSON<Receipt> not null
+  receipt.coupon: null
+  receipt.lines[].discount: null
 */
-SELECT id, receipt::VARCHAR AS receipt FROM orders ORDER BY id;
+SELECT id, json_transform(receipt,
+    '{"number": "BIGINT", "coupon": "VARCHAR", "lines": [{"sku": "VARCHAR", "discount": "BIGINT"}]}'
+) AS receipt
+FROM orders ORDER BY id;
 
-/* QUERY receipt_only :pluck
-result:
-  receipt: JSON<Receipt>
-*/
-SELECT receipt::VARCHAR AS receipt FROM orders ORDER BY id;
+-- QUERY strict_receipts :pluck
+SELECT json_transform_strict(receipt, '{"number": "BIGINT", "lines": [{"sku": "VARCHAR"}]}') AS receipt
+FROM orders ORDER BY id;
 
 -- QUERY same_twice :one :pluck
 @set word = 'a'
 @set other = 'b'
 SELECT ${word} || ${other} || ${word} AS text;
 
--- QUERY nested :one
+/* QUERY nested :one
+result:
+  address.geo.lon: null
+  lines[]: null
+  floors[].note: null
+*/
 SELECT
     {'city': 'Izmir', 'geo': {'lat': 38.4::DOUBLE, 'lon': NULL::DOUBLE}} AS address,
     [{'sku': 'A1', 'quantity': 2}, NULL] AS lines,
     MAP {'red': [1, 2]} AS sizes,
     [[1], [2, 3]] AS grid,
     [1, 2, 3]::INTEGER[3] AS fixed,
-    MAP {'home': {'floor': 3}} AS floors;
+    MAP {'home': {'floor': 3, 'note': NULL::VARCHAR}} AS floors;
 
 -- QUERY scalars :one
 SELECT
@@ -73,10 +80,7 @@ SELECT
     ['00000000-0000-0000-0000-000000000002'::UUID] AS ids, 'paid'::order_status AS status,
     union_value(num := 2) AS choice;
 
-/* QUERY read_events
-result:
-  total: not null
-*/
+-- QUERY read_events
 @set path = 'tests/test-go-events.csv'
 SELECT * FROM read_csv(${path});
 

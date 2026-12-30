@@ -7,7 +7,6 @@ package ${packageName}
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -146,7 +145,7 @@ func (c sqgColumn[T]) Scan(src any) error {
 	return nil
 }
 
-var errSqgNull = errors.New("got NULL, column was generated as not null")
+var errSqgNull = errors.New("got NULL, write null for this value under result: if that is expected")
 
 // sqgValue never converts. A different type means the data no longer matches the generated code.
 func sqgValue[T any](src any) (T, error) {
@@ -197,16 +196,6 @@ func sqgUUID(src any) (duckdb.UUID, error) {
 	}
 	err := id.Scan(src)
 	return id, err
-}
-
-func sqgJSON[T any](src any) (T, error) {
-	var out T
-	text, err := sqgValue[string](src)
-	if err != nil {
-		return out, err
-	}
-	err = json.Unmarshal([]byte(text), &out)
-	return out, err
 }
 
 func sqgList[T any](decode func(any) (T, error)) func(any) ([]T, error) {
