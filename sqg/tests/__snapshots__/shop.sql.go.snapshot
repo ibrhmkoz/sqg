@@ -5,6 +5,7 @@ package shop
 import (
 	"context"
 	"database/sql"
+	"iter"
 	"math/big"
 	"time"
 
@@ -97,10 +98,9 @@ func (q *Shop) CountOrders(ctx context.Context) (int64, error) {
 	return queryCountOrders.one(ctx, q.db, sqlCountOrders)
 }
 
-const sqlReceipts = `SELECT id, json_transform(receipt,
-    '{"number": "BIGINT", "coupon": "VARCHAR", "lines": [{"sku": "VARCHAR", "discount": "BIGINT"}]}'
-) AS receipt
-FROM orders ORDER BY id;`
+const sqlReceipts = `SELECT * REPLACE ("receipt"::VARCHAR AS "receipt") FROM (
+SELECT id, receipt FROM orders ORDER BY id
+)`
 
 type ReceiptsRow struct {
 	ID      int64
@@ -109,23 +109,31 @@ type ReceiptsRow struct {
 
 type ReceiptsRowReceipt struct {
 	Number int64
-	Coupon sql.Null[string]
+	Paid   bool
 	Lines  []ReceiptsRowReceiptLines
+	Prices map[string]int64
+	Coupon sql.Null[string]
 }
 
 func decodeReceiptsRowReceipt(src any) (ReceiptsRowReceipt, error) {
 	var out ReceiptsRowReceipt
-	fields, err := sqgStruct(src, 3)
+	fields, err := sqgValue[map[string]any](src)
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "number", &out.Number, sqgValue[int64]); err != nil {
+	if err := sqgJSONField(fields, "number", &out.Number, sqgJSONInt); err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "coupon", &out.Coupon, sqgNull(sqgValue[string])); err != nil {
+	if err := sqgJSONField(fields, "paid", &out.Paid, sqgValue[bool]); err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "lines", &out.Lines, sqgList(decodeReceiptsRowReceiptLines)); err != nil {
+	if err := sqgJSONField(fields, "lines", &out.Lines, sqgList(decodeReceiptsRowReceiptLines)); err != nil {
+		return out, err
+	}
+	if err := sqgJSONField(fields, "prices", &out.Prices, sqgJSONMap(sqgJSONInt)); err != nil {
+		return out, err
+	}
+	if err := sqgJSONField(fields, "coupon", &out.Coupon, sqgNull(sqgValue[string])); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -133,19 +141,23 @@ func decodeReceiptsRowReceipt(src any) (ReceiptsRowReceipt, error) {
 
 type ReceiptsRowReceiptLines struct {
 	Sku      string
+	Price    float64
 	Discount sql.Null[int64]
 }
 
 func decodeReceiptsRowReceiptLines(src any) (ReceiptsRowReceiptLines, error) {
 	var out ReceiptsRowReceiptLines
-	fields, err := sqgStruct(src, 2)
+	fields, err := sqgValue[map[string]any](src)
 	if err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
+	if err := sqgJSONField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
 		return out, err
 	}
-	if err := sqgField(fields, "discount", &out.Discount, sqgNull(sqgValue[int64])); err != nil {
+	if err := sqgJSONField(fields, "price", &out.Price, sqgJSONFloat); err != nil {
+		return out, err
+	}
+	if err := sqgJSONField(fields, "discount", &out.Discount, sqgNull(sqgJSONInt)); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -157,7 +169,7 @@ var queryReceipts = sqgQuery[ReceiptsRow]{
 	func(row *ReceiptsRow) []any {
 		return []any{
 			sqgInto(&row.ID, sqgValue[int64]),
-			sqgInto(&row.Receipt, decodeReceiptsRowReceipt),
+			sqgInto(&row.Receipt, sqgJSON(decodeReceiptsRowReceipt)),
 		}
 	},
 }
@@ -166,57 +178,41 @@ func (q *Shop) Receipts(ctx context.Context) ([]ReceiptsRow, error) {
 	return queryReceipts.many(ctx, q.db, sqlReceipts)
 }
 
-const sqlStrictReceipts = `SELECT json_transform_strict(receipt, '{"number": "BIGINT", "lines": [{"sku": "VARCHAR"}]}') AS receipt
-FROM orders ORDER BY id;`
-
-type StrictReceiptsValue struct {
-	Number int64
-	Lines  []StrictReceiptsValueLines
+// EachReceipts is Receipts for results that are too large to hold in a slice.
+func (q *Shop) EachReceipts(ctx context.Context) iter.Seq2[ReceiptsRow, error] {
+	return queryReceipts.seq(ctx, q.db, sqlReceipts)
 }
 
-func decodeStrictReceiptsValue(src any) (StrictReceiptsValue, error) {
-	var out StrictReceiptsValue
-	fields, err := sqgStruct(src, 2)
-	if err != nil {
-		return out, err
-	}
-	if err := sqgField(fields, "number", &out.Number, sqgValue[int64]); err != nil {
-		return out, err
-	}
-	if err := sqgField(fields, "lines", &out.Lines, sqgList(decodeStrictReceiptsValueLines)); err != nil {
-		return out, err
-	}
-	return out, nil
-}
+const sqlTotalQuantity = `SELECT sum(id) FROM orders;`
 
-type StrictReceiptsValueLines struct {
-	Sku string
-}
-
-func decodeStrictReceiptsValueLines(src any) (StrictReceiptsValueLines, error) {
-	var out StrictReceiptsValueLines
-	fields, err := sqgStruct(src, 1)
-	if err != nil {
-		return out, err
-	}
-	if err := sqgField(fields, "sku", &out.Sku, sqgValue[string]); err != nil {
-		return out, err
-	}
-	return out, nil
-}
-
-var queryStrictReceipts = sqgQuery[StrictReceiptsValue]{
-	"strict_receipts",
-	[]string{"receipt"},
-	func(row *StrictReceiptsValue) []any {
+var queryTotalQuantity = sqgQuery[int64]{
+	"total_quantity",
+	[]string{"sum(id)"},
+	func(row *int64) []any {
 		return []any{
-			sqgInto(row, decodeStrictReceiptsValue),
+			sqgInto(row, sqgHugeInt),
 		}
 	},
 }
 
-func (q *Shop) StrictReceipts(ctx context.Context) ([]StrictReceiptsValue, error) {
-	return queryStrictReceipts.many(ctx, q.db, sqlStrictReceipts)
+func (q *Shop) TotalQuantity(ctx context.Context) (int64, error) {
+	return queryTotalQuantity.one(ctx, q.db, sqlTotalQuantity)
+}
+
+const sqlExactTotal = `SELECT sum(id) AS total FROM orders;`
+
+var queryExactTotal = sqgQuery[*big.Int]{
+	"exact_total",
+	[]string{"total"},
+	func(row **big.Int) []any {
+		return []any{
+			sqgInto(row, sqgValue[*big.Int]),
+		}
+	},
+}
+
+func (q *Shop) ExactTotal(ctx context.Context) (*big.Int, error) {
+	return queryExactTotal.one(ctx, q.db, sqlExactTotal)
 }
 
 type SameTwiceParams struct {
@@ -468,6 +464,11 @@ func (q *Shop) ReadEvents(ctx context.Context, path string) ([]ReadEventsRow, er
 	return queryReadEvents.many(ctx, q.db, sqlReadEvents, path)
 }
 
+// EachReadEvents is ReadEvents for results that are too large to hold in a slice.
+func (q *Shop) EachReadEvents(ctx context.Context, path string) iter.Seq2[ReadEventsRow, error] {
+	return queryReadEvents.seq(ctx, q.db, sqlReadEvents, path)
+}
+
 type SourceEventsRow struct {
 	Name string
 }
@@ -484,6 +485,11 @@ var querySourceEvents = sqgQuery[SourceEventsRow]{
 
 func (q *Shop) SourceEvents(ctx context.Context, sourcesEvents string) ([]SourceEventsRow, error) {
 	return querySourceEvents.many(ctx, q.db, `SELECT name FROM read_csv(`+sqgLiteral(sourcesEvents)+`);`)
+}
+
+// EachSourceEvents is SourceEvents for results that are too large to hold in a slice.
+func (q *Shop) EachSourceEvents(ctx context.Context, sourcesEvents string) iter.Seq2[SourceEventsRow, error] {
+	return querySourceEvents.seq(ctx, q.db, `SELECT name FROM read_csv(`+sqgLiteral(sourcesEvents)+`);`)
 }
 
 const sqlFindUser = `SELECT $1::UUID;`
@@ -514,6 +520,11 @@ var queryOptionalFilter = sqgQuery[string]{
 
 func (q *Shop) OptionalFilter(ctx context.Context, params OptionalFilterParams) ([]string, error) {
 	return queryOptionalFilter.many(ctx, q.db, sqlOptionalFilter, sqgSlice(params.Customers), sqgPointer(params.Minimum))
+}
+
+// EachOptionalFilter is OptionalFilter for results that are too large to hold in a slice.
+func (q *Shop) EachOptionalFilter(ctx context.Context, params OptionalFilterParams) iter.Seq2[string, error] {
+	return queryOptionalFilter.seq(ctx, q.db, sqlOptionalFilter, sqgSlice(params.Customers), sqgPointer(params.Minimum))
 }
 
 const sqlBacktick = "SELECT '`' AS tick;"

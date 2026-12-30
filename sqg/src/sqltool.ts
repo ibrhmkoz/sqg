@@ -56,6 +56,8 @@ const configSchema = z.object({
 export interface ColumnOverride {
   type?: string;
   nullable?: boolean;
+  /** The annotation is a bare type. `nullable` is then a default, not something it says. */
+  typeOnly?: boolean;
 }
 
 /** Parse `[type] [null | not null]`. A type alone means nullable. */
@@ -66,7 +68,7 @@ function parseColumnOverride(text: string): ColumnOverride | undefined {
     return match[1] ? { type: match[1], nullable } : { nullable };
   }
   if (/^\S+$/.test(text.trim()) && !/^not$/i.test(text.trim())) {
-    return { type: text.trim(), nullable: true };
+    return { type: text.trim(), nullable: true, typeOnly: true };
   }
   return undefined;
 }
@@ -1005,8 +1007,10 @@ function applyResultAnnotations(query: SQLQuery): void {
     );
   }
   query.columns = query.columns.map((col) => {
-    const override = annotations.get(col.name);
-    return override?.type
+    const annotation = annotations.get(col.name);
+    if (!annotation) return col;
+    const { typeOnly: _, ...override } = annotation;
+    return override.type
       ? { ...col, ...override, introspectedType: col.type }
       : { ...col, ...override };
   });

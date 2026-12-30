@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import type { SyntaxNode } from "@lezer/common";
 import consola from "consola";
 import { SqgError } from "./errors.js";
+import type { JsonShape } from "./json-shape.js";
 import { parser } from "./parser/sql-parser.js";
 import { Config, type ExtraVariable } from "./sqltool.js";
 
@@ -65,6 +66,9 @@ export class EnumType implements IsColumnType {
  * A driver can still decode it to something else. The Go driver does.
  */
 export class JsonType implements IsColumnType {
+  /** @param shape - what the sample rows hold. Known only for a column that is JSON itself. */
+  constructor(public shape?: JsonShape) {}
+
   toString(): string {
     return "VARCHAR";
   }

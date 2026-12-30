@@ -7,16 +7,8 @@ import {
   MapType,
   StructType,
 } from "../sql-query.js";
-
-/** Raised without column context. The generator adds the query and the column. */
-export class UnsupportedGoType extends Error {
-  constructor(
-    message: string,
-    public suggestion: string,
-  ) {
-    super(message);
-  }
-}
+import { JsonDocument, JsonMap, JsonObject, JsonScalar, type JsonScalarType } from "./go-json.js";
+import { UnsupportedGoType } from "./unsupported-go-type.js";
 
 /** How one SQL type appears in Go. */
 interface GoType {
@@ -43,7 +35,8 @@ const SCALARS: Record<string, GoType> = {
   USMALLINT: value("uint16"),
   UINTEGER: value("uint32"),
   UBIGINT: value("uint64"),
-  HUGEINT: value("*big.Int", true),
+  // sum(BIGINT) is a HUGEINT. Real totals fit in 64 bits, and one that does not is an error.
+  HUGEINT: { name: "int64", decoder: "sqgHugeInt", hasNil: false },
   UHUGEINT: value("*big.Int", true),
   BIGNUM: value("*big.Int", true),
   FLOAT: value("float32"),
@@ -66,46 +59,65 @@ const SCALARS: Record<string, GoType> = {
   REAL: value("float64"),
 };
 
-const GIVE_JSON_A_SHAPE = `Give it a shape in the SQL: json_transform_strict(payload, '{"user_id": "BIGINT"}')`;
+const BIG_INT = value("*big.Int", true);
+
+const JSON_SCALARS: Record<JsonScalarType, GoType> = {
+  VARCHAR: value("string"),
+  BOOLEAN: value("bool"),
+  BIGINT: { name: "int64", decoder: "sqgJSONInt", hasNil: false },
+  DOUBLE: { name: "float64", decoder: "sqgJSONFloat", hasNil: false },
+  JSON: { name: "json.RawMessage", decoder: "sqgJSONRaw", hasNil: true },
+};
+
 const FIXED_ARRAY = /^(.+)\[\d+\]$/;
 
-/** Answers whether the value at a path may be NULL. Paths look like `address.city` and `tags[]`. */
-export type IsNullable = (path: string) => boolean;
+/** What is known about the values inside a row. Paths look like `address.city` and `tags[]`. */
+export interface PathRules {
+  isNullable(path: string): boolean;
+  /** Type the query states under `result:`. */
+  statedType(path: string): string | undefined;
+}
 
 /**
  * @param structName - Go name for the struct found inside this type, if there is one
  */
-function goType(
-  type: ColumnType,
-  structName: string,
-  path: string,
-  isNullable: IsNullable,
-): GoType {
+function goType(type: ColumnType, structName: string, path: string, rules: PathRules): GoType {
   if (type instanceof JsonType) {
     // The driver decodes JSON to map[string]any. Numbers above 2^53 lose digits there.
     throw new UnsupportedGoType(
-      "duckdb-go decodes JSON columns to 'any' and rounds large numbers",
-      GIVE_JSON_A_SHAPE,
+      "JSON inside a list, struct or map is not supported",
+      "Cast it to text in the SQL, for example payloads::VARCHAR[]",
     );
+  }
+  if (type instanceof JsonScalar) {
+    return JSON_SCALARS[type.sqlType];
   }
   if (type instanceof EnumType) {
     return SCALARS.VARCHAR;
   }
-  if (type instanceof StructType) {
+  if (type instanceof StructType || type instanceof JsonObject) {
     return { name: structName, decoder: `decode${structName}`, hasNil: false };
   }
   if (type instanceof ListType) {
-    return listOf(goColumnType(type.baseType, structName, `${path}[]`, isNullable));
+    return listOf(goColumnType(type.baseType, structName, `${path}[]`, rules));
+  }
+  if (type instanceof JsonMap) {
+    const element = goColumnType(type.valueType, structName, `${path}[]`, rules);
+    return {
+      name: `map[string]${element.name}`,
+      decoder: `sqgJSONMap(${element.decoder})`,
+      hasNil: true,
+    };
   }
   if (type instanceof MapType) {
-    const key = goType(type.keyType.type, "", path, isNullable);
+    const key = goType(type.keyType.type, "", path, rules);
     if (key.hasNil || type.keyType.type instanceof StructType) {
       throw new UnsupportedGoType(
         `duckdb-go cannot read a MAP with ${type.keyType.type} keys`,
         "Use map_entries() or a scalar key",
       );
     }
-    const element = goColumnType(type.valueType.type, structName, `${path}[]`, isNullable);
+    const element = goColumnType(type.valueType.type, structName, `${path}[]`, rules);
     return {
       name: `map[${key.name}]${element.name}`,
       decoder: `sqgMap(${key.decoder}, ${element.decoder})`,
@@ -115,6 +127,9 @@ function goType(
 
   const text = type.toString();
   const upper = text.toUpperCase();
+  if (upper === "HUGEINT" && rules.statedType(path)?.toUpperCase() === "HUGEINT") {
+    return BIG_INT;
+  }
   const scalar = SCALARS[upper];
   if (scalar) {
     return scalar;
@@ -131,12 +146,12 @@ function goType(
   if (upper === "VARIANT") {
     throw new UnsupportedGoType(
       "duckdb-go cannot read VARIANT",
-      GIVE_JSON_A_SHAPE.replace("payload", "payload::JSON"),
+      "Cast it to JSON in the SQL: payload::JSON AS payload",
     );
   }
   const array = FIXED_ARRAY.exec(text);
   if (array) {
-    return listOf(goColumnType(array[1], structName, `${path}[]`, isNullable));
+    return listOf(goColumnType(array[1], structName, `${path}[]`, rules));
   }
   throw new UnsupportedGoType(
     `type ${text} has no Go equivalent`,
@@ -153,16 +168,23 @@ export function goColumnType(
   type: ColumnType,
   structName: string,
   path: string,
-  isNullable: IsNullable,
+  rules: PathRules,
 ): { name: string; decoder: string } {
-  const go = goType(type, structName, path, isNullable);
-  if (!isNullable(path)) {
+  if (type instanceof JsonDocument) {
+    // A NULL column and a JSON null mean the same, so NULL is handled inside the document.
+    const { name, decoder } = goColumnType(type.content, structName, path, rules);
+    return { name, decoder: `sqgJSON(${decoder})` };
+  }
+  const go = goType(type, structName, path, rules);
+  if (!rules.isNullable(path)) {
     return { name: go.name, decoder: go.decoder };
   }
   return go.hasNil
     ? { name: go.name, decoder: `sqgNil(${go.decoder})` }
     : { name: `sql.Null[${go.name}]`, decoder: `sqgNull(${go.decoder})` };
 }
+
+export const NO_RULES: PathRules = { isNullable: () => false, statedType: () => undefined };
 
 /** Go type of a query parameter. List elements are plain values: a caller passes []string. */
 export function goParameterType(type: ColumnType, nullable: boolean): string {
@@ -179,7 +201,10 @@ export function goParameterType(type: ColumnType, nullable: boolean): string {
   if (type instanceof JsonType || type.toString().toUpperCase() === "UUID") {
     return nullable ? "sql.Null[string]" : "string";
   }
-  const go = goType(type, "", "", () => false);
+  if (type.toString().toUpperCase() === "HUGEINT") {
+    return "*big.Int";
+  }
+  const go = goType(type, "", "", NO_RULES);
   return nullable && !go.hasNil ? `sql.Null[${go.name}]` : go.name;
 }
 
@@ -187,8 +212,10 @@ export function goParameterType(type: ColumnType, nullable: boolean): string {
 export function structInside(
   type: ColumnType,
   path: string,
-): { struct: StructType; path: string } | undefined {
-  if (type instanceof StructType) return { struct: type, path };
+): { struct: StructType | JsonObject; path: string } | undefined {
+  if (type instanceof JsonDocument) return structInside(type.content, path);
+  if (type instanceof StructType || type instanceof JsonObject) return { struct: type, path };
+  if (type instanceof JsonMap) return structInside(type.valueType, `${path}[]`);
   if (type instanceof ListType) return structInside(type.baseType, `${path}[]`);
   if (type instanceof MapType) return structInside(type.valueType.type, `${path}[]`);
   return undefined;
@@ -213,7 +240,7 @@ const RESERVED = new Set(
     "interface map package range return select struct switch type var " +
     "any bool byte error false float32 float64 int int16 int32 int64 int8 nil string true " +
     "uint uint16 uint32 uint64 uint8 " +
-    "big context ctx duckdb q sql time"
+    "big context ctx duckdb iter json q sql time"
   ).split(" "),
 );
 

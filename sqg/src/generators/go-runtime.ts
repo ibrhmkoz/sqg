@@ -7,9 +7,13 @@ package ${packageName}
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
+	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -73,6 +77,19 @@ func (q sqgQuery[T]) many(ctx context.Context, db SqgDB, text string, args ...an
 		return nil, err
 	}
 	return out, nil
+}
+
+// seq runs the query when the loop starts. An error ends the loop as its last element.
+func (q sqgQuery[T]) seq(ctx context.Context, db SqgDB, text string, args ...any) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		err := q.each(ctx, db, text, args, func(row T) bool {
+			return yield(row, nil)
+		})
+		if err != nil {
+			var none T
+			yield(none, err)
+		}
+	}
 }
 
 // one returns the first row. It returns sql.ErrNoRows when there is none.
@@ -196,6 +213,106 @@ func sqgUUID(src any) (duckdb.UUID, error) {
 	}
 	err := id.Scan(src)
 	return id, err
+}
+
+// sqgHugeInt reads a 128-bit integer, such as sum(BIGINT), that is expected to fit in 64 bits.
+func sqgHugeInt(src any) (int64, error) {
+	v, err := sqgValue[*big.Int](src)
+	if err != nil {
+		return 0, err
+	}
+	if !v.IsInt64() {
+		return 0, fmt.Errorf("%s does not fit in int64, write HUGEINT for this value under result:", v)
+	}
+	return v.Int64(), nil
+}
+
+// sqgJSON parses text and decodes the parsed value. NULL and a JSON null both reach decode as nil.
+func sqgJSON[T any](decode func(any) (T, error)) func(any) (T, error) {
+	return func(src any) (T, error) {
+		if src == nil {
+			return decode(nil)
+		}
+		var none T
+		text, err := sqgValue[string](src)
+		if err != nil {
+			return none, err
+		}
+		decoder := json.NewDecoder(strings.NewReader(text))
+		// Without this every number becomes a float64 and loses digits above 2^53.
+		decoder.UseNumber()
+		var parsed any
+		if err := decoder.Decode(&parsed); err != nil {
+			return none, err
+		}
+		return decode(parsed)
+	}
+}
+
+func sqgJSONInt(src any) (int64, error) {
+	number, err := sqgValue[json.Number](src)
+	if err != nil {
+		return 0, err
+	}
+	v, err := strconv.ParseInt(number.String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("got %s, code was generated for int64", number)
+	}
+	return v, nil
+}
+
+func sqgJSONFloat(src any) (float64, error) {
+	number, err := sqgValue[json.Number](src)
+	if err != nil {
+		return 0, err
+	}
+	v, err := number.Float64()
+	if err != nil {
+		return 0, err
+	}
+	// 0.1 is always rounded a little. A rounded integer is a wrong id or amount.
+	if whole, ok := new(big.Int).SetString(number.String(), 10); ok {
+		if back, _ := big.NewFloat(v).Int(nil); back.Cmp(whole) != 0 {
+			return 0, fmt.Errorf("%s does not fit in float64 exactly", number)
+		}
+	}
+	return v, nil
+}
+
+func sqgJSONRaw(src any) (json.RawMessage, error) {
+	if src == nil {
+		return nil, errSqgNull
+	}
+	return json.Marshal(src)
+}
+
+func sqgJSONMap[V any](decode func(any) (V, error)) func(any) (map[string]V, error) {
+	return func(src any) (map[string]V, error) {
+		fields, err := sqgValue[map[string]any](src)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]V, len(fields))
+		for key, field := range fields {
+			if out[key], err = decode(field); err != nil {
+				return nil, fmt.Errorf("JSON key %q: %w", key, err)
+			}
+		}
+		return out, nil
+	}
+}
+
+// sqgJSONField treats a missing key as NULL, so only a nullable field may be missing.
+func sqgJSONField[T any](fields map[string]any, name string, dst *T, decode func(any) (T, error)) error {
+	v, err := decode(fields[name])
+	if err != nil {
+		if _, ok := fields[name]; !ok {
+			err = errors.New("key is missing, write null for this value under result: if that is expected")
+		}
+		return fmt.Errorf("JSON field %q: %w", name, err)
+	}
+	*dst = v
+	return nil
 }
 
 func sqgList[T any](decode func(any) (T, error)) func(any) ([]T, error) {

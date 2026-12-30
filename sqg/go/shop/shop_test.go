@@ -44,7 +44,7 @@ func TestInsertThenRead(t *testing.T) {
 
 	_, err := queries.InsertOrder(ctx, shop.InsertOrderParams{
 		ID: 7, Customer: "Ayse", Tags: []string{"gift", "rush"}, PlacedAt: placedAt,
-		Receipt: `{"number": 9007199254740993, "lines": [{"sku": "A1"}], "added_later": 1}`,
+		Receipt: `{"number": 9007199254740993, "paid": true, "lines": [{"sku": "A1", "price": 5}], "prices": {"red": 3}, "added_later": 1}`,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -67,43 +67,116 @@ func TestInsertThenRead(t *testing.T) {
 	}
 	equal(t, count, 1)
 
-	// float64 would turn the last digit into 2. The coupon is missing, which the query allows.
+	// float64 would turn the last digit into 2. Coupon and discount are missing here.
+	// They are missing in some sample rows too, so the generated type allows it.
 	receipts, err := queries.Receipts(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	equal(t, receipts, []shop.ReceiptsRow{{ID: 7, Receipt: shop.ReceiptsRowReceipt{
 		Number: 9007199254740993,
-		Lines:  []shop.ReceiptsRowReceiptLines{{Sku: "A1"}},
+		Paid:   true,
+		Lines:  []shop.ReceiptsRowReceiptLines{{Sku: "A1", Price: 5}},
+		Prices: map[string]int64{"red": 3},
 	}}})
 }
 
 func TestBrokenJSON(t *testing.T) {
 	ctx := context.Background()
-	for _, test := range []struct{ name, receipt, loose, strict string }{
-		{"empty", `{}`, `struct field "number": got NULL`, `does not have key "number"`},
-		{"key missing", `{"lines": []}`, `struct field "number": got NULL`, `does not have key "number"`},
-		{"key is null", `{"number": null, "lines": []}`, `struct field "number": got NULL`, `struct field "number": got NULL`},
-		{"wrong type", `{"number": "many", "lines": []}`, `struct field "number": got NULL`, "Failed to cast value to numerical"},
-		{"key missing in a list", `{"number": 1, "lines": [{"sku": "A1"}, {}]}`, `item 1: struct field "sku": got NULL`, `does not have key "sku"`},
+	for _, test := range []struct{ name, receipt, want string }{
+		{"good", `{"number": 1, "paid": true, "lines": [], "prices": {}}`, ""},
+		{"empty", `{}`, `JSON field "number": key is missing`},
+		{"null document", `null`, "got NULL"},
+		{"list instead of object", `[]`, "got []interface {}, code was generated for map[string]interface {}"},
+		{"key is null", `{"number": null, "paid": true, "lines": [], "prices": {}}`, `JSON field "number": got NULL`},
+		{"decimal in an integer", `{"number": 3.5, "paid": true, "lines": [], "prices": {}}`, `JSON field "number": got 3.5, code was generated for int64`},
+		{"text in an integer", `{"number": "3", "paid": true, "lines": [], "prices": {}}`, `JSON field "number": got string`},
+		{"integer in a text", `{"number": 1, "coupon": 7, "paid": true, "lines": [], "prices": {}}`, `JSON field "coupon": got json.Number, code was generated for string`},
+		{"key missing in a list", `{"number": 1, "paid": true, "lines": [{"sku": "A1", "price": 1}, {"price": 2}], "prices": {}}`, `item 1: JSON field "sku": key is missing`},
+		{"integer rounded by float64", `{"number": 1, "paid": true, "lines": [{"sku": "A1", "price": 9007199254740993}], "prices": {}}`, "9007199254740993 does not fit in float64 exactly"},
+		{"wrong map value", `{"number": 1, "paid": true, "lines": [], "prices": {"red": "x"}}`, `JSON key "red": got string`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			queries := shop.NewShop(open(t))
 			if _, err := queries.InsertOrder(ctx, shop.InsertOrderParams{ID: 1, Customer: "Ayse", Receipt: test.receipt}); err != nil {
 				t.Fatal(err)
 			}
-			_, loose := queries.Receipts(ctx)
-			t.Log(loose)
-			if loose == nil || !strings.Contains(loose.Error(), test.loose) {
-				t.Errorf("got %v, want %s", loose, test.loose)
+			_, err := queries.Receipts(ctx)
+			t.Log(err)
+			if test.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
 			}
-			_, strict := queries.StrictReceipts(ctx)
-			t.Log(strict)
-			if strict == nil || !strings.Contains(strict.Error(), test.strict) {
-				t.Errorf("got %v, want %s", strict, test.strict)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Errorf("got %v, want %s", err, test.want)
 			}
 		})
 	}
+}
+
+func TestSum(t *testing.T) {
+	ctx, db := context.Background(), open(t)
+	queries := shop.NewShop(db)
+	if _, err := db.Exec("INSERT INTO orders (id, customer) VALUES (9223372036854775806, 'Ayse'), (1, 'Ceren')"); err != nil {
+		t.Fatal(err)
+	}
+	total, err := queries.TotalQuantity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, total, int64(9223372036854775807))
+
+	if _, err := db.Exec("INSERT INTO orders (id, customer) VALUES (2, 'Deniz')"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = queries.TotalQuantity(ctx)
+	if err == nil || !strings.Contains(err.Error(), "9223372036854775809 does not fit in int64") {
+		t.Errorf("got %v, want an overflow error", err)
+	}
+	exact, err := queries.ExactTotal(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equal(t, exact.String(), "9223372036854775809")
+}
+
+func TestEach(t *testing.T) {
+	ctx, db := context.Background(), open(t)
+	queries := shop.NewShop(db)
+	if _, err := db.Exec(`INSERT INTO orders (id, customer, receipt)
+		SELECT i, 'Ayse', CASE WHEN i = 3 THEN '{}' ELSE '{"number": 1, "paid": true, "lines": [], "prices": {}}' END FROM range(5) t(i)`); err != nil {
+		t.Fatal(err)
+	}
+
+	var ids []int64
+	var last error
+	for row, err := range queries.EachReceipts(ctx) {
+		if err != nil {
+			last = err
+			continue
+		}
+		ids = append(ids, row.ID)
+	}
+	equal(t, ids, []int64{0, 1, 2})
+	if last == nil || !strings.Contains(last.Error(), "key is missing") {
+		t.Errorf("got %v, want the error of row 3", last)
+	}
+
+	// A loop that stops early must give its connection back.
+	db.SetMaxOpenConns(1)
+	for row, err := range queries.EachReceipts(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		equal(t, row.ID, 0)
+		break
+	}
+	if err := db.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	equal(t, db.Stats().InUse, 0)
 }
 
 func TestOneWithoutRows(t *testing.T) {

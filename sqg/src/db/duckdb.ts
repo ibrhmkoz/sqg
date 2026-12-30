@@ -9,6 +9,7 @@ import {
 } from "@duckdb/node-api";
 import consola from "consola";
 import { DatabaseError, SqlExecutionError } from "../errors.js";
+import { JsonShape } from "../json-shape.js";
 import {
   type ColumnType,
   EnumType,
@@ -254,10 +255,21 @@ export const duckdb = new (class implements DatabaseEngine {
       }
 
       if (query.isQuery) {
-        if (query.isOne) {
+        const hasJson = query.columns.some((c) => c.type instanceof JsonType);
+        if (query.isOne && !hasJson) {
           return await stmt.runAndRead();
         }
-        return await stmt.runAndReadAll();
+        const reader = await stmt.runAndReadAll();
+        if (hasJson) {
+          const values = reader.getColumns();
+          query.columns = query.columns.map((column, index) => {
+            if (!(column.type instanceof JsonType)) return column;
+            const shape = new JsonShape();
+            for (const text of values[index] ?? []) shape.addText(text as string | null);
+            return { ...column, type: new JsonType(shape) };
+          });
+        }
+        return reader;
       }
       return await stmt.run();
     } catch (error) {

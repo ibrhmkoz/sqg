@@ -12,13 +12,18 @@ CREATE TABLE orders (
 -- MIGRATE create_status
 CREATE TYPE order_status AS ENUM ('open', 'paid');
 
+-- TESTDATA orders
+INSERT INTO orders (id, customer, receipt) VALUES
+    (100, 'Ceren', '{"number": 1, "coupon": "YAZ", "paid": true, "lines": [{"sku": "A1", "price": 5.5}, {"sku": "B2", "price": 7, "discount": 2}], "prices": {"red": 1}}'),
+    (101, 'Deniz', '{"number": 2, "paid": false, "lines": [], "prices": {"blue": 2, "green": 3}}');
+
 -- EXEC insert_order
 @set id = 1
 @set customer = 'Ayse'
 @set note = null
 @set tags = ['gift']
 @set placed_at = '2026-01-02 03:04:05'
-@set receipt = '{"number": 1, "lines": []}'
+@set receipt = '{"number": 3, "paid": true, "lines": [], "prices": {}}'
 INSERT INTO orders (id, customer, note, tags, total, placed_at, receipt)
 VALUES (${id}, ${customer}, ${note}, ${tags}, 12.50, ${placed_at}, ${receipt});
 
@@ -36,17 +41,18 @@ SELECT count(*) FROM orders;
 
 /* QUERY receipts
 result:
-  receipt.coupon: null
-  receipt.lines[].discount: null
+  receipt.prices: MAP
 */
-SELECT id, json_transform(receipt,
-    '{"number": "BIGINT", "coupon": "VARCHAR", "lines": [{"sku": "VARCHAR", "discount": "BIGINT"}]}'
-) AS receipt
-FROM orders ORDER BY id;
+SELECT id, receipt FROM orders ORDER BY id;
 
--- QUERY strict_receipts :pluck
-SELECT json_transform_strict(receipt, '{"number": "BIGINT", "lines": [{"sku": "VARCHAR"}]}') AS receipt
-FROM orders ORDER BY id;
+-- QUERY total_quantity :one :pluck
+SELECT sum(id) FROM orders;
+
+/* QUERY exact_total :one :pluck
+result:
+  total: HUGEINT
+*/
+SELECT sum(id) AS total FROM orders;
 
 -- QUERY same_twice :one :pluck
 @set word = 'a'
@@ -67,7 +73,10 @@ SELECT
     [1, 2, 3]::INTEGER[3] AS fixed,
     MAP {'home': {'floor': 3, 'note': NULL::VARCHAR}} AS floors;
 
--- QUERY scalars :one
+/* QUERY scalars :one
+result:
+  huge: HUGEINT
+*/
 SELECT
     true AS flag, 1::TINYINT AS i8, 2::SMALLINT AS i16, 3::INTEGER AS i32, 4::BIGINT AS i64,
     5::UTINYINT AS u8, 6::USMALLINT AS u16, 7::UINTEGER AS u32, 18446744073709551615::UBIGINT AS u64,
