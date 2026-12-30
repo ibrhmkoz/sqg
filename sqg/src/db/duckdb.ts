@@ -12,6 +12,7 @@ import { DatabaseError, SqlExecutionError } from "../errors.js";
 import {
   type ColumnType,
   EnumType,
+  JsonType,
   ListType,
   MapType,
   type SQLQuery,
@@ -73,6 +74,9 @@ function convertType(type: DuckDBType): ColumnType {
   if (type instanceof DuckDBEnumType) {
     const name = type.alias ?? enumNameCache.get(enumCacheKey(type.values));
     return new EnumType(type.values, name);
+  }
+  if (type.alias === "JSON") {
+    return new JsonType();
   }
 
   return type.toString();

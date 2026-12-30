@@ -10,7 +10,7 @@ export const DB_ENGINES = ["sqlite", "duckdb", "postgres"] as const;
 export type DbEngine = (typeof DB_ENGINES)[number];
 
 /** Supported languages */
-export const LANGUAGES = ["typescript", "java", "python"] as const;
+export const LANGUAGES = ["typescript", "java", "python", "go"] as const;
 export type Language = (typeof LANGUAGES)[number];
 
 /** Generator information */
@@ -19,7 +19,7 @@ export interface GeneratorInfo {
   engine: DbEngine;
   driver: string;
   description: string;
-  extension: ".ts" | ".java" | ".py";
+  extension: ".ts" | ".java" | ".py" | ".go";
   template: string;
 }
 
@@ -121,6 +121,14 @@ export const GENERATORS: Record<string, GeneratorInfo> = {
     extension: ".py",
     template: "python.hbs",
   },
+  "go/duckdb/duckdb-go": {
+    language: "go",
+    engine: "duckdb",
+    driver: "duckdb-go",
+    description: "Go with database/sql and duckdb-go v2",
+    extension: ".go",
+    template: "go-duckdb.hbs",
+  },
 } as const;
 
 /** Default drivers for language/engine combinations */
@@ -133,6 +141,7 @@ export const DEFAULT_DRIVERS: Record<string, string> = {
   "python/sqlite": "sqlite3",
   "python/duckdb": "duckdb",
   "python/postgres": "psycopg",
+  "go/duckdb": "duckdb-go",
 };
 
 /** List of all full generator names */
@@ -289,7 +298,7 @@ Modifiers:
                 same order) auto-uses the table's row type with no annotation.
 
 Generator config (sqg.yaml, under gen[].config):
-  package       Java package name for generated classes (Java only)
+  package       Package name of the generated code (Java, Go)
   migrations    true → generate applyMigrations() with built-in tracking
   observer      true → generate an optional instrumentation hook (Java only).
                 Emits a shared SqgObserver interface + a (Connection, SqgObserver)

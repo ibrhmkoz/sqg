@@ -1,0 +1,3 @@
+# Generated from tests/test-go-duckdb.sql by `just test-go`
+shop/*.sql.go
+shop/sqg_runtime.go

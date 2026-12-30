@@ -1,0 +1,15 @@
+version: 1
+
+name: test-go-duckdb
+
+sources:
+  - name: events
+    path: test-go-events.csv
+
+sql:
+  - files:
+      - test-go-duckdb.sql
+    gen:
+      - generator: go/duckdb
+        name: Shop
+        output: ../go/shop/

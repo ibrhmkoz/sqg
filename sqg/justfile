@@ -27,6 +27,12 @@ test-java:
 test-python:
   cd python && uv run pytest tests/ -v
 
+# Generate Go code and run the Go integration tests
+[group("test")]
+test-go:
+  pnpm sqg tests/test-go-duckdb.yaml
+  cd go && go vet ./... && go test ./...
+
 # ─── Code Generation ────────────────────────────────────────────
 
 # Generate all code from test SQL files

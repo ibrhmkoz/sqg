@@ -6,6 +6,7 @@ import {
   SHORT_GENERATOR_NAMES,
 } from "../constants.js";
 import { InvalidGeneratorError } from "../errors.js";
+import { GoDuckDBGenerator } from "./go-duckdb-generator.js";
 import { JavaDuckDBArrowGenerator } from "./java-duckdb-arrow-generator.js";
 import { JavaGenerator } from "./java-generator.js";
 import { PythonGenerator } from "./python-generator.js";
@@ -14,6 +15,7 @@ import { TsDuckDBGenerator } from "./typescript-duckdb-generator.js";
 import { TsGenerator } from "./typescript-generator.js";
 
 export { BaseGenerator } from "./base-generator.js";
+export { GoDuckDBGenerator } from "./go-duckdb-generator.js";
 export { JavaDuckDBArrowGenerator } from "./java-duckdb-arrow-generator.js";
 export { JavaGenerator } from "./java-generator.js";
 export { PythonGenerator } from "./python-generator.js";
@@ -51,6 +53,8 @@ export function getGenerator(generator: string): Generator {
         return new PythonGenerator(`templates/${info.template}`, "duckdb");
       case "python/psycopg":
         return new PythonGenerator(`templates/${info.template}`, "postgres");
+      case "go/duckdb-go":
+        return new GoDuckDBGenerator(`templates/${info.template}`);
       default:
         // This shouldn't happen if GENERATORS is properly configured
         throw new Error(`No generator class for ${key}`);

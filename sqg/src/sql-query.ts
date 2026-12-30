@@ -8,6 +8,8 @@ import { Config, type ExtraVariable } from "./sqltool.js";
 export interface ColumnInfo {
   name: string;
   type: ColumnType;
+  /** The type the database reported, when a `result:` annotation replaced it. */
+  introspectedType?: ColumnType;
   nullable: boolean;
   /** Whether this column is auto-generated (SERIAL, IDENTITY, etc.) — excluded from bulk insert appenders */
   generated?: boolean;
@@ -55,6 +57,16 @@ export class EnumType implements IsColumnType {
 
   toString(): string {
     return `ENUM(${this.values.map((v) => `'${v}'`).join(", ")})`;
+  }
+}
+
+/**
+ * DuckDB's JSON type. DuckDB stores JSON as text, so it prints as VARCHAR.
+ * A driver can still decode it to something else. The Go driver does.
+ */
+export class JsonType implements IsColumnType {
+  toString(): string {
+    return "VARCHAR";
   }
 }
 

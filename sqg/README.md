@@ -13,7 +13,7 @@ queries with it and then generate the code from the same file.
 
 - **Type-safe by design** - Generates fully-typed code with accurate column types inferred from your database
 - **Multiple database engines** - Supports SQLite, DuckDB, and PostgreSQL
-- **Multiple language targets** - Generate TypeScript, Java, or Python code from the same SQL files
+- **Multiple language targets** - Generate TypeScript, Java, Python, or Go code from the same SQL files
 - **Arrow API support** - Can generate Apache Arrow API bindings for DuckDB (Java)
 - **DBeaver compatible** - Works seamlessly with DBeaver for database development and testing
 - **Complex type support** - DuckDB: Handles structs, lists, and maps
@@ -140,6 +140,7 @@ console.log(user?.name);
 | Python | SQLite | sqlite3 | `python/sqlite` | Tested |
 | Python | DuckDB | duckdb | `python/duckdb` | Tested |
 | Python | PostgreSQL | psycopg3 | `python/postgres` | Tested |
+| Go | DuckDB | database/sql + duckdb-go v2 | `go/duckdb` | Experimental |
 
 ## CLI Commands
 

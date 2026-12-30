@@ -233,8 +233,17 @@ Generators follow the pattern `<language>/<engine>[/<driver>]`:
 | `python/sqlite` | `python/sqlite/sqlite3` | Python with sqlite3 standard library |
 | `python/duckdb` | `python/duckdb/duckdb` | Python with duckdb driver |
 | `python/postgres` | `python/postgres/psycopg` | Python with psycopg3 driver |
+| `go/duckdb` | `go/duckdb/duckdb-go` | Go with database/sql and duckdb-go v2 (experimental) |
 
 The driver can be omitted to use the default driver for that language/engine combination.
+
+### Go (experimental)
+
+- A file `shop.sql` becomes `shop.sql.go`. Shared helpers go to `sqg_runtime.go` in the same package.
+- A column that may be NULL becomes `sql.Null[T]`. Lists, maps, `[]byte` and `*big.Int` use `nil` instead. Write `not null` under `result:` to drop it.
+- JSON columns are rejected, because duckdb-go decodes them to `any` and rounds large numbers. Write `payload::VARCHAR AS payload` and annotate it as `payload: JSON<YourGoType>`.
+- Generated code checks column names, column order and exact types at run time. A changed parquet or CSV file is an error, not a wrong value.
+- Not supported yet: appenders, `applyMigrations`, `attach<Source>`, `:result=Name`, struct and map parameters.
 
 ## Development Workflow
 

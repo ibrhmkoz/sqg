@@ -573,8 +573,8 @@ export function buildProjectFromCliOptions(options: CliProjectOptions): Project 
     output: options.output || ".", // Placeholder for stdout - not used when writeToStdout is true
   };
 
-  // Add config for Java generators (package name)
-  if (generatorInfo.language === "java") {
+  // Java and Go files need a package name
+  if (generatorInfo.language === "java" || generatorInfo.language === "go") {
     genConfig.config = {
       package: "generated",
     };
@@ -666,7 +666,7 @@ export function parseProjectConfig(filePath: string): Project {
   return result.data;
 }
 
-function detectParameterType(value: string): string {
+export function detectParameterType(value: string): string {
   if (isBlobLiteral(value)) {
     return "BLOB";
   }
@@ -999,7 +999,12 @@ function applyResultAnnotations(query: SQLQuery): void {
       { suggestion: `Columns of the query: ${names.join(", ")}` },
     );
   }
-  query.columns = query.columns.map((col) => ({ ...col, ...annotations.get(col.name) }));
+  query.columns = query.columns.map((col) => {
+    const override = annotations.get(col.name);
+    return override?.type
+      ? { ...col, ...override, introspectedType: col.type }
+      : { ...col, ...override };
+  });
 }
 
 export function validateQueries(queries: SQLQuery[]) {
